@@ -34,7 +34,9 @@ The recommended way to use this project is through the **[sync_scheduler.ipynb](
     - `SPREADSHEET_ID`: Set in the first cell of the notebook.
     - `CALENDAR_ID`: Set in the first cell of the notebook.
     - `_calendar_event_template.jsonc`: Customize the event body using `{Variable}` notation.
-    - **Header Format**: The script supports both single times (e.g., `7 am EST`) and time ranges (e.g., `7 am - 7:45 am EST`). Duration is calculated automatically (defaults to 10 mins). Use the `{duration}` variable in your template.
+    - **Header & Timezone Format**:
+      - **Row 3 (Timezone Row)**: Dropdown above each time slot column in the format `[A-Z]{3,4}\s\(UTC[+-]\d\d:\d\d\)` (e.g., `EST (UTC-05:00)`).
+      - **Row 4 (Time Slot Headers)**: Supports 24-hour ranges (e.g., `0700 - 0745`), conventional 12-hour ranges (e.g., `7 - 7:45 am`), and single times (e.g., `0700`, `7 am`, defaulting to 10 mins). Duration is calculated automatically and exposed via `{duration}` in your template, along with `{tz_offset}` for the UTC offset.
 
 ## 📖 Alternative: CLI Usage (Advanced)
 

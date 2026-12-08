@@ -27,58 +27,158 @@ CREDS_PATH = '.credentials/credentials.json'
 def get_services():
     return get_google_services(TOKEN_PATH, CREDS_PATH, SCOPES)
 
-def parse_time_est(header_str):
-    """
-    Extracts time(s) from headers like '7 am CST | 1 pm GMT | 8 am EST'
-    or '7 am - 7:45 am EST | 6 am CST'.
-    Specifically looks for the 'am/pm EST' part as requested.
-    Returns (start_iso, end_iso, duration_mins) or (None, None, None).
-    """
+def parse_timezone(tz_str):
+    """Extracts a UTC offset string from a timezone dropdown value.
 
-    def to_24h(time_str):
-        time_str = time_str.lower().replace(' ', '')
-        if 'pm' in time_str and '12' not in time_str:
-            h = int(time_str.replace('pm', '').split(':')[0]) + 12
-            m = time_str.replace('pm', '').split(':')[1] if ':' in time_str else '00'
-            return f"{h:02d}:{m}"
-        elif 'am' in time_str and '12' in time_str:
-            m = time_str.replace('am', '').split(':')[1] if ':' in time_str else '00'
-            return f"00:{m}"
-        else:
-            time_part = time_str.replace('am', '').replace('pm', '')
-            h = int(time_part.split(':')[0])
-            m = time_part.split(':')[1] if ':' in time_part else '00'
-            return f"{h:02d}:{m}"
+    Args:
+        tz_str: Timezone string such as 'EST (UTC-05:00)' or 'GMT (UTC+00:00)'.
 
-    # Try range first: 7 am - 7:45 am EST
-    range_match = re.search(r'(\d+(?::\d+)?\s*[ap]m)\s*-\s*(\d+(?::\d+)?\s*[ap]m)\s*EST', header_str, re.IGNORECASE)
-    if not range_match:
-        # Fallback to single time: 7 am EST
-        single_match = re.search(r'(\d+(?::\d+)?\s*[ap]m)\s*EST', header_str, re.IGNORECASE)
-        if not single_match:
-            # Fallback to first available time if EST isn't found
-            single_match = re.search(r'(\d+(?::\d+)?\s*[ap]m)', header_str, re.IGNORECASE)
-        
-        if single_match:
-            start_iso = to_24h(single_match.group(1))
-            # Default to 10 mins
-            start_dt = datetime.datetime.strptime(start_iso, "%H:%M")
-            end_dt = start_dt + datetime.timedelta(minutes=10)
-            return start_iso, end_dt.strftime("%H:%M"), 10
+    Returns:
+        The UTC offset string (e.g., '-05:00'), or None if not matched.
+    """
+    if not tz_str:
+        return None
+    match = re.search(r'[A-Z]{3,4}\s\(UTC([+-]\d{2}:\d{2})\)', str(tz_str))
+    return match.group(1) if match else None
+
+
+def _to_24h_12hr(time_str, meridiem):
+    """Converts a 12-hour time string and meridiem to 'HH:MM' 24-hour format.
+
+    Args:
+        time_str: Time string such as '7' or '7:45'.
+        meridiem: 'am' or 'pm' (case-insensitive).
+
+    Returns:
+        Formatted 24-hour time string 'HH:MM'.
+    """
+    parts = time_str.split(':')
+    hour = int(parts[0])
+    minute = int(parts[1]) if len(parts) > 1 else 0
+    mer = meridiem.lower()
+    if mer == 'pm' and hour != 12:
+        hour += 12
+    elif mer == 'am' and hour == 12:
+        hour = 0
+    return f'{hour:02d}:{minute:02d}'
+
+
+def _normalize_24h(time_str):
+    """Normalizes a 24-hour time string ('0700' or '07:00') to 'HH:MM'.
+
+    Args:
+        time_str: 24-hour time string.
+
+    Returns:
+        Normalized 'HH:MM' string, or None if out of valid 24-hour range.
+    """
+    digits = time_str.replace(':', '')
+    hour = int(digits[:2])
+    minute = int(digits[2:])
+    if 0 <= hour <= 23 and 0 <= minute <= 59:
+        return f'{hour:02d}:{minute:02d}'
+    return None
+
+
+def _infer_start_meridiem(start_str, end_str, end_meridiem):
+    """Infers the start meridiem when only the end time specifies am/pm.
+
+    Args:
+        start_str: Start time string without meridiem (e.g., '7' or '11:30').
+        end_str: End time string (e.g., '7:45' or '12:15').
+        end_meridiem: End meridiem ('am' or 'pm').
+
+    Returns:
+        Inferred meridiem ('am' or 'pm') for the start time.
+    """
+    start_h = int(start_str.split(':')[0])
+    end_h = int(end_str.split(':')[0])
+    end_mer = end_meridiem.lower()
+    opposite = 'am' if end_mer == 'pm' else 'pm'
+
+    if end_h == 12 and start_h < 12:
+        return opposite
+    if start_h > end_h and start_h != 12:
+        return opposite
+    return end_mer
+
+
+def parse_time_slot(header_str):
+    """Extracts start/end times and duration from a signup column header.
+
+    Supports 24-hour ranges (e.g., '0700 - 0745', '07:00 - 07:45'),
+    conventional 12-hour ranges (e.g., '7 - 7:45 am', '7 am - 7:45 am'),
+    and single-time fallbacks (defaulting to a 10-minute duration).
+
+    Args:
+        header_str: Column header string from the Signup sheet.
+
+    Returns:
+        Tuple of (start_iso, end_iso, duration_mins), or (None, None, None)
+        if no valid time is found.
+    """
+    if not header_str:
+        return None, None, None
+
+    # 1. Conventional 12-hour range: e.g. '7 - 7:45 am' or '7 am - 7:45 am'
+    range_12h = re.search(
+        r'(\d{1,2}(?::\d{2})?)\s*([ap]m)?\s*-\s*'
+        r'(\d{1,2}(?::\d{2})?)\s*([ap]m)\b',
+        header_str,
+        re.IGNORECASE,
+    )
+    if range_12h:
+        s_str, s_mer, e_str, e_mer = range_12h.groups()
+        if not s_mer:
+            s_mer = _infer_start_meridiem(s_str, e_str, e_mer)
+        start_iso = _to_24h_12hr(s_str, s_mer)
+        end_iso = _to_24h_12hr(e_str, e_mer)
     else:
-        start_iso = to_24h(range_match.group(1))
-        end_iso = to_24h(range_match.group(2))
-        
-        start_dt = datetime.datetime.strptime(start_iso, "%H:%M")
-        end_dt = datetime.datetime.strptime(end_iso, "%H:%M")
-        # Handle overnight ranges if any (though unlikely for this use case)
-        if end_dt <= start_dt:
-            end_dt += datetime.timedelta(days=1)
-        
-        duration = int((end_dt - start_dt).total_seconds() / 60)
-        return start_iso, end_iso, duration
+        # 2. 24-hour range: e.g. '0700 - 0745' or '07:00 - 07:45'
+        range_24h = re.search(
+            r'\b(\d{2}:?\d{2})\s*-\s*(\d{2}:?\d{2})\b',
+            header_str,
+        )
+        if range_24h:
+            start_iso = _normalize_24h(range_24h.group(1))
+            end_iso = _normalize_24h(range_24h.group(2))
+            if not start_iso or not end_iso:
+                return None, None, None
+        else:
+            # 3. Single-time fallback (12-hour, then 24-hour), default 10 mins
+            single_12h = re.search(
+                r'(\d{1,2}(?::\d{2})?)\s*([ap]m)\b',
+                header_str,
+                re.IGNORECASE,
+            )
+            if single_12h:
+                start_iso = _to_24h_12hr(
+                    single_12h.group(1), single_12h.group(2)
+                )
+            else:
+                single_24h = re.search(r'\b(\d{2}:?\d{2})\b', header_str)
+                if not single_24h:
+                    return None, None, None
+                start_iso = _normalize_24h(single_24h.group(1))
+                if not start_iso:
+                    return None, None, None
 
-    return None, None, None
+            start_dt = datetime.datetime.strptime(start_iso, '%H:%M')
+            end_dt = start_dt + datetime.timedelta(minutes=10)
+            return start_iso, end_dt.strftime('%H:%M'), 10
+
+    start_dt = datetime.datetime.strptime(start_iso, '%H:%M')
+    end_dt = datetime.datetime.strptime(end_iso, '%H:%M')
+    if end_dt <= start_dt:
+        end_dt += datetime.timedelta(days=1)
+
+    duration = int((end_dt - start_dt).total_seconds() / 60)
+    return start_iso, end_iso, duration
+
+
+def parse_time_est(header_str):
+    """Deprecated alias for parse_time_slot."""
+    return parse_time_slot(header_str)
 
 def col_to_letter(n):
     string = ""
@@ -134,35 +234,32 @@ def create_scheduled_events(calendar_service, calendar_id, events_to_create, csv
     return created_records
 
 def prepare_event_body(row, template_text):
+    """Prepares the event JSON body by substituting variables into the template.
+
+    Args:
+        row: Mapping with Date, Day, Start, End, Duration, Contact, and
+            optional TimezoneOffset.
+        template_text: Raw JSONC template string.
+
+    Returns:
+        Parsed event body dictionary ready for Google Calendar API.
     """
-    Prepares the event JSON body by substituting variables into the template.
-    """
-    vars = {
+    vars_dict = {
         "date": row['Date'],
         "day_of_week": row['Day'],
         "time_iso": row['Start'],
         "end_time_iso": row['End'],
-        "duration": row['Duration']
+        "duration": row['Duration'],
+        "tz_offset": row.get('TimezoneOffset', '-05:00'),
     }
-    vars.update(row['Contact'])
-    
+    vars_dict.update(row['Contact'])
+
     event_json_str = template_text
-    for key, val in vars.items():
-        # Properly escape the value for JSON
-        escaped_val = json.dumps(str(val))
-        # If the placeholder is inside quotes like "{key}", we want to replace the whole thing 
-        # but since our template has "{key}" and we want to preserve quotes if we were doing simple string replace,
-        # but here we are substituting into a JSON structure.
-        # The existing logic did: escaped_val = json.dumps(str(val))[1:-1]
-        # which strips the surrounding quotes. This is only safe for single-line strings.
-        # For multiline strings, we need to be more careful.
-        
-        # Actually, let's keep it simple: the template uses "{key}". 
-        # If we replace {key} with the contents of json.dumps(val)[1:-1], it should work 
-        # because json.dumps handles newlines and control characters as \n, \r, etc.
+    for key, val in vars_dict.items():
+        # Strip surrounding quotes from json.dumps so newlines/quotes are escaped
         safe_val = json.dumps(str(val))[1:-1]
         event_json_str = event_json_str.replace(f"{{{key}}}", safe_val)
-    
+
     return JsoncParser.parse_str(event_json_str)
 
 def create_event(service, calendar_id, event_body):
@@ -205,18 +302,28 @@ def main(dry_run=True, test_teacher=None, limit=None):
         spreadsheetId=SPREADSHEET_ID, range=signup_range).execute()
     signup_rows = signup_result.get('values', [])
 
-    if not signup_rows:
+    if len(signup_rows) < 4:
         print("No signup data found.")
         return
 
-    # Header is at index 2 (Row 3)
-    header_row = signup_rows[2]
-    time_slots = {} # col_index -> (start_iso, end_iso, duration)
+    # Timezone dropdown row is at index 2 (Row 3); Header is at index 3 (Row 4)
+    timezone_row = signup_rows[2]
+    header_row = signup_rows[3]
+    time_slots = {}  # col_index -> (start_iso, end_iso, duration, tz_offset)
     for i, header in enumerate(header_row):
-        if i < 2: continue # Skip first two columns (Instructions/Dates)
-        start_iso, end_iso, duration = parse_time_est(header)
+        if i < 2:
+            continue  # Skip first two columns (Instructions/Dates)
+        start_iso, end_iso, duration = parse_time_slot(header)
         if start_iso:
-            time_slots[i] = (start_iso, end_iso, duration)
+            tz_str = timezone_row[i] if i < len(timezone_row) else ""
+            tz_offset = parse_timezone(tz_str)
+            if not tz_offset:
+                print(
+                    f"Warning: Missing or invalid timezone '{tz_str}' at "
+                    f"column {col_to_letter(i + 1)}; defaulting to -05:00."
+                )
+                tz_offset = '-05:00'
+            time_slots[i] = (start_iso, end_iso, duration, tz_offset)
 
     # 3. Iterate and Process
     errors = []
@@ -224,7 +331,8 @@ def main(dry_run=True, test_teacher=None, limit=None):
     preview_data = []
 
     for row_idx, row in enumerate(signup_rows):
-        if row_idx < 3: continue # Skip instructions and headers
+        if row_idx < 4:
+            continue  # Skip instructions, timezone row, and headers
         
         # Column B (idx 1) is Date: "Weekday, YYYY-MM-DD"
         if len(row) < 2: continue
@@ -251,28 +359,20 @@ def main(dry_run=True, test_teacher=None, limit=None):
                 continue
             
             contact_info = teacher_map[teacher_name]
-            start_time_iso, end_time_iso, duration = time_slots[col_idx]
-            
-            # Prepare substitution variables
-            vars = {
-                "date": date_str,
-                "day_of_week": day_of_week,
-                "time_iso": start_time_iso,
-                "end_time_iso": end_time_iso,
-                "duration": duration
-            }
-            vars.update(contact_info) # Adds {First Name}, {Last Name}, etc.
+            start_time_iso, end_time_iso, duration, tz_offset = time_slots[col_idx]
 
-            # Substitute in template safely
-            event_json_str = template_str
-            for key, val in vars.items():
-                # We dump the value to JSON to ensure high/low characters and quotes are escaped
-                # Then we strip the surrounding quotes that json.dumps adds to strings
-                escaped_val = json.dumps(str(val))[1:-1]
-                event_json_str = event_json_str.replace(f"{{{key}}}", escaped_val)
-            
+            row_data = {
+                "Date": date_str,
+                "Day": day_of_week,
+                "Start": start_time_iso,
+                "End": end_time_iso,
+                "Duration": duration,
+                "TimezoneOffset": tz_offset,
+                "Contact": contact_info,
+            }
+
             try:
-                event_data = JsoncParser.parse_str(event_json_str)
+                event_data = prepare_event_body(row_data, template_str)
                 
                 # Test Mode Enhancements: Prefix summary and remove attendees if --limit is used
                 if limit is not None:

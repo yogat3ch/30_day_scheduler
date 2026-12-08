@@ -2,7 +2,7 @@ import pandas as pd
 import re
 import datetime
 from jsonc_parser.parser import JsoncParser
-from sync_scheduler import parse_time_est
+from sync_scheduler import col_to_letter, parse_time_slot, parse_timezone
 
 def fetch_google_sheets_data(sheets_service, spreadsheet_id, signup_sheet, contact_sheet, template_file):
     """
@@ -40,49 +40,70 @@ def fetch_google_sheets_data(sheets_service, spreadsheet_id, signup_sheet, conta
     signup_rows = signup_result.get('values', [])
 
     df_pending = pd.DataFrame()
-    if signup_rows:
-        header_row = signup_rows[2]
+    if len(signup_rows) >= 4:
+        timezone_row = signup_rows[2]
+        header_row = signup_rows[3]
         time_slots = {}
         for i, header in enumerate(header_row):
-            if i < 2: continue
-            start_iso, end_iso, duration = parse_time_est(header)
+            if i < 2:
+                continue
+            start_iso, end_iso, duration = parse_time_slot(header)
             if start_iso:
-                time_slots[i] = (start_iso, end_iso, duration)
-        
+                tz_str = timezone_row[i] if i < len(timezone_row) else ''
+                tz_offset = parse_timezone(tz_str)
+                if not tz_offset:
+                    print(
+                        f"Warning: Missing or invalid timezone '{tz_str}' at "
+                        f"column {col_to_letter(i + 1)}; defaulting to -05:00."
+                    )
+                    tz_offset = '-05:00'
+                time_slots[i] = (start_iso, end_iso, duration, tz_offset)
+
         pending_events = []
-        
+
         for row_idx, row in enumerate(signup_rows):
-            if row_idx < 3: continue
-            if len(row) < 2: continue
-            
+            if row_idx < 4:
+                continue
+            if len(row) < 2:
+                continue
+
             date_raw = row[1]
             date_match = re.search(r'\d{4}-\d{2}-\d{2}', date_raw)
-            if not date_match: continue
+            if not date_match:
+                continue
             date_str = date_match.group(0)
             day_of_week = date_raw.split(',')[0].strip()
 
             for col_idx, teacher_name in enumerate(row):
-                if col_idx not in time_slots: continue
-                if not teacher_name or teacher_name.strip() == "": continue
-                
+                if col_idx not in time_slots:
+                    continue
+                if not teacher_name or teacher_name.strip() == '':
+                    continue
+
                 teacher_name = teacher_name.strip()
-                if teacher_name not in teacher_map: continue
-                
+                if teacher_name not in teacher_map:
+                    continue
+
                 contact_info = teacher_map[teacher_name]
-                start_time_iso, end_time_iso, duration = time_slots[col_idx]
-                
-                start_dt = datetime.datetime.strptime(f"{date_str} {start_time_iso}", "%Y-%m-%d %H:%M")
-                
+                start_time_iso, end_time_iso, duration, tz_offset = time_slots[
+                    col_idx
+                ]
+
+                start_dt = datetime.datetime.strptime(
+                    f"{date_str} {start_time_iso}", '%Y-%m-%d %H:%M'
+                )
+
                 pending_events.append({
-                    "Summary": f"{duration}-Minute Guided Session: {teacher_name}",
-                    "Begin": start_dt.isoformat(),
-                    "Teacher": teacher_name,
-                    "Contact": contact_info,
-                    "Date": date_str,
-                    "Day": day_of_week,
-                    "Start": start_time_iso,
-                    "End": end_time_iso,
-                    "Duration": duration
+                    'Summary': f"{duration}-Minute Guided Session: {teacher_name}",
+                    'Begin': f"{start_dt.isoformat()}{tz_offset}",
+                    'Teacher': teacher_name,
+                    'Contact': contact_info,
+                    'Date': date_str,
+                    'Day': day_of_week,
+                    'Start': start_time_iso,
+                    'End': end_time_iso,
+                    'Duration': duration,
+                    'TimezoneOffset': tz_offset,
                 })
 
         df_pending = pd.DataFrame(pending_events)
